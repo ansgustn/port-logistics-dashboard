@@ -1,7 +1,7 @@
 import axios from 'axios';
 
 // FastAPI 서버 주소 (실서비스 배포 시 환경 변수에서 가져오는 것을 권장)
-const FASTAPI_URL = process.env.FASTAPI_URL || 'http://localhost:8000/api/predict/wait-time';
+const FASTAPI_URL = process.env.FASTAPI_URL || 'http://127.0.0.1:8000/api/predict/wait-time';
 
 export const getTerminalWaitTime = async (req, res) => {
     try {

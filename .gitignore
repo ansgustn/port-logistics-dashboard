@@ -37,6 +37,10 @@ out/
 # IDEs & System files
 .vscode/
 .idea/
+.vs/
+**/.vs/
+*.vsconfig
+**/*.vsconfig
 *.swp
 *.swo
 .DS_Store
@@ -44,14 +48,24 @@ Thumbs.db
 
 # Unity build artifacts & temp
 [Aa]sset[Ss]erver/
+**/[Aa]sset[Ss]erver/
 [Bb]uild/
 [Bb]uilds/
+**/[Bb]uilds/
 [Ll]ibrary/
+**/[Ll]ibrary/
 [Ll]ocal[Ss]etting*/
+**/[Ll]ocal[Ss]etting*/
 [Mm]emoryCaptures/
+**/[Mm]emoryCaptures/
 [Oo]bj/
+**/[Oo]bj/
 [Tt]emp/
+**/[Tt]emp/
 [Uu]ser[Ss]ettings/
+**/[Uu]ser[Ss]ettings/
+[Ll]ogs/
+**/[Ll]ogs/
 *.csproj
 *.unityproj
 *.sln

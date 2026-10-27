@@ -3,7 +3,7 @@ import { updateRealTruck } from '../services/socketService.js';
 import { snapToRoad } from '../utils/mapMatcher.js';
 import axios from 'axios';
 
-const FASTAPI_URL = process.env.FASTAPI_URL || 'http://localhost:8000/api/predict/wait-time';
+const FASTAPI_URL = process.env.FASTAPI_URL || 'http://127.0.0.1:8000/api/predict/wait-time';
 
 export const saveSensorLog = async (req, res) => {
     try {
@@ -42,20 +42,24 @@ export const saveSensorLog = async (req, res) => {
         }
 
         // 3. MongoDB 저장
-        const logData = {
-            timestamp: timestamp ? new Date(timestamp) : new Date(),
-            truck_id: truck_id,
-            raw_gps: raw_gps,
-            corrected_gps: { type: 'Point', coordinates: [snappedLng, snappedLat] },
-            imu: imu,
-            prediction: predictionResult ? {
-                predicted_wait_time_minutes: predictionResult.predicted_wait_time_minutes,
-                status: predictionResult.status,
-                co2_emissions_kg: predictionResult.co2_emissions_kg
-            } : undefined
-        };
-        const newLog = new SensorLog(logData);
-        await newLog.save();
+        try {
+            const logData = {
+                timestamp: timestamp ? new Date(timestamp) : new Date(),
+                truck_id: truck_id,
+                raw_gps: raw_gps,
+                corrected_gps: { type: 'Point', coordinates: [snappedLng, snappedLat] },
+                imu: imu,
+                prediction: predictionResult ? {
+                    predicted_wait_time_minutes: predictionResult.predicted_wait_time_minutes,
+                    status: predictionResult.status,
+                    co2_emissions_kg: predictionResult.co2_emissions_kg
+                } : undefined
+            };
+            const newLog = new SensorLog(logData);
+            await newLog.save();
+        } catch (dbErr) {
+            console.warn('⚠️ MongoDB 저장 건너뜀 (DB 연결 지연 또는 미연결):', dbErr.message);
+        }
 
         // 4. WebSocket 업데이트를 위해 메모리 갱신
         const truckData = {

@@ -30,12 +30,27 @@ public class TrafficSimulator : MonoBehaviour
 
     void SpawnTruck()
     {
+        if (spawnPoint == null)
+        {
+            Debug.LogWarning("[TrafficSimulator] SpawnPoint가 설정되지 않았습니다! Inspector에서 SpawnPoint를 연결해주세요.");
+            return;
+        }
+
+        if (terminals == null || terminals.Length == 0)
+        {
+            Debug.LogWarning("[TrafficSimulator] Terminals 배열이 비어있습니다! Inspector에서 Terminal 오브젝트들을 연결해주세요.");
+            return;
+        }
+
         GameObject newTruck = Instantiate(truckPrefab, spawnPoint.position, Quaternion.identity);
         TruckController controller = newTruck.GetComponent<TruckController>();
         
         // 무작위 터미널로 목적지 할당 (추후 AI의 라우팅 분배 로직으로 교체되는 지점)
         Transform randomTerminal = terminals[Random.Range(0, terminals.Length)];
-        controller.SetDestination(randomTerminal);
+        if (controller != null && randomTerminal != null)
+        {
+            controller.SetDestination(randomTerminal);
+        }
         
         totalSpawned++;
     }

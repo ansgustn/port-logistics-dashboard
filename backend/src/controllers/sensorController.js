@@ -1,9 +1,15 @@
 import SensorLog from '../models/SensorLog.js';
-import { updateRealTruck } from '../services/socketService.js';
-import { snapToRoad } from '../utils/mapMatcher.js';
+import { updateRealTruck, snapToRoad } from '../services/socketService.js';
 import axios from 'axios';
 
 const FASTAPI_URL = process.env.FASTAPI_URL || 'http://127.0.0.1:8000/api/predict/wait-time';
+
+// 센서 데이터가 들어올 때마다 AI 서버를 호출하면 트럭 수 × 전송 주기만큼 요청이 몰려
+// ML 서버가 멈출 수 있으므로, 예측 결과를 5초간 캐시해 재사용합니다.
+const PREDICTION_TTL_MS = 5000;
+let cachedPrediction = null;
+let cachedAt = 0;
+let inflight = null;
 
 export const saveSensorLog = async (req, res) => {
     try {
@@ -17,28 +23,32 @@ export const saveSensorLog = async (req, res) => {
         }
 
         // 1. 맵 매칭 (Snapping)
-        // 모바일 앱에서 OSRM 실도로 경로를 기반으로 전송하므로, 
-        // 기존의 임의 직선 구간(ROUTES)으로 강제 매칭하는 로직을 해제합니다.
+        // OpenStreetMap 실제 도로망(roadNetwork.js)의 가장 가까운 도로 위로 보정합니다.
         const rawLng = raw_gps.coordinates[0];
         const rawLat = raw_gps.coordinates[1];
-        // 육상 도로망 위로 맵 매칭 (Snap to Road)
         const [snappedLng, snappedLat] = snapToRoad(rawLng, rawLat);
 
         // 2. AI 서버 대기시간/탄소배출 예측 호출
-        let predictionResult = null;
-        try {
-            const aiResponse = await axios.post(FASTAPI_URL, {
-                cargo_volume: 2500, // 더미 데이터로 전송
-                temperature: 28.5,
-                precipitation: 0,
-                traffic_volume: 550,
-                terminal_code: 'PNC', 
-                day_of_week: 'FRI',
-                time_block: '12-18'
-            });
-            predictionResult = aiResponse.data;
-        } catch (e) {
-            console.error("AI 서버 호출 실패:", e.message);
+        let predictionResult = cachedPrediction;
+        if (Date.now() - cachedAt > PREDICTION_TTL_MS) {
+            try {
+                inflight = inflight || axios.post(FASTAPI_URL, {
+                    cargo_volume: 2500, // 더미 데이터로 전송
+                    temperature: 28.5,
+                    precipitation: 0,
+                    traffic_volume: 550,
+                    terminal_code: 'PNC',
+                    day_of_week: 'FRI',
+                    time_block: '12-18'
+                }, { timeout: 3000 });
+                const aiResponse = await inflight;
+                cachedPrediction = predictionResult = aiResponse.data;
+                cachedAt = Date.now();
+            } catch (e) {
+                console.error("AI 서버 호출 실패:", e.message);
+            } finally {
+                inflight = null;
+            }
         }
 
         // 3. MongoDB 저장

@@ -1,10 +1,17 @@
 import { useEffect, useRef, useState } from 'react';
 
-export default function VisionAICanvas({ cameraMode = 'CAM_GATE_A', terminalCode = 'PNC' }) {
+export default function VisionAICanvas({ cameraMode = 'CAM_GATE_A', terminalCode = 'PNC', gateQueue = null }) {
   const canvasRef = useRef(null);
   const [imageLoaded, setImageLoaded] = useState(false);
+  // 1초마다 바뀌는 대기열 데이터는 ref로 넘겨 렌더 루프를 재시작하지 않음
+  const gateQueueRef = useRef(gateQueue);
+  useEffect(() => { gateQueueRef.current = gateQueue; }, [gateQueue]);
 
   useEffect(() => {
+    if (cameraMode === 'CAM_GATE_QUEUE') {
+      return startQueueCamera(canvasRef.current, terminalCode, gateQueueRef);
+    }
+
     const canvas = canvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext('2d');
@@ -170,6 +177,142 @@ export default function VisionAICanvas({ cameraMode = 'CAM_GATE_A', terminalCode
       }}></div>
     </div>
   );
+}
+
+// ---------------------------------------------------------------
+// 게이트 진입 대기열 CCTV (CAM_GATE_QUEUE)
+//  - 서버 gate_status 의 실제 대기열(순번·차량번호·대기시간)을 원근 투영으로 렌더링
+//  - 카메라는 대기열 후미에서 게이트 방향을 바라보는 시점 (선두 차량이 가장 멀리)
+//  - 대기열이 줄면 각 차량이 앞으로 부드럽게 전진
+// ---------------------------------------------------------------
+function startQueueCamera(canvas, terminalCode, gateQueueRef) {
+  if (!canvas) return undefined;
+  const ctx = canvas.getContext('2d');
+  const W = canvas.width, H = canvas.height;
+  const HORIZON = H * 0.3, F = 90, CAM_H = 1.4, SPACING = 1.25;
+  const shown = new Map(); // truckId -> 화면상 대기 순번(보간값)
+  let frame = 0, rafId;
+
+  const project = (x, z) => ({ x: W / 2 + (x * F) / z, y: HORIZON + (CAM_H * F) / z, s: F / z });
+
+  const render = () => {
+    frame++;
+    const gate = gateQueueRef.current;
+    const queue = gate?.queue || [];
+    const gateZ = Math.max(queue.length, 5) * SPACING + 2.5;
+
+    // 배경: 하늘/야드 + 도로
+    const sky = ctx.createLinearGradient(0, 0, 0, HORIZON);
+    sky.addColorStop(0, '#0b1220');
+    sky.addColorStop(1, '#1e293b');
+    ctx.fillStyle = sky;
+    ctx.fillRect(0, 0, W, HORIZON);
+    ctx.fillStyle = '#111827';
+    ctx.fillRect(0, HORIZON, W, H - HORIZON);
+
+    const roadL = project(-3.2, 0.9), roadR = project(3.2, 0.9);
+    const farL = project(-3.2, gateZ + 6), farR = project(3.2, gateZ + 6);
+    ctx.fillStyle = '#273244';
+    ctx.beginPath();
+    ctx.moveTo(roadL.x, H); ctx.lineTo(farL.x, farL.y); ctx.lineTo(farR.x, farR.y); ctx.lineTo(roadR.x, H);
+    ctx.closePath();
+    ctx.fill();
+
+    // 차선 점선 (흐르지 않음: 정차 중인 대기열)
+    ctx.strokeStyle = 'rgba(250, 204, 21, 0.55)';
+    ctx.lineWidth = 2;
+    for (let z = 1.2; z < gateZ + 4; z += 1.4) {
+      const a = project(0, z), b = project(0, z + 0.6);
+      ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
+    }
+
+    // 게이트 부스 + 차단기
+    const g = project(0, gateZ);
+    ctx.fillStyle = '#334155';
+    ctx.fillRect(g.x + 2.4 * g.s, g.y - 3.2 * g.s, 1.2 * g.s, 3.2 * g.s);
+    ctx.fillStyle = '#0ea5e9';
+    ctx.fillRect(g.x - 3.4 * g.s, g.y - 3.6 * g.s, 6.8 * g.s, 0.4 * g.s);
+    ctx.fillStyle = '#e2e8f0';
+    ctx.font = `bold ${Math.max(8, 0.35 * g.s)}px monospace`;
+    ctx.fillText(`${terminalCode} GATE`, g.x - 1.2 * g.s, g.y - 3.25 * g.s);
+    const barrierOpen = gate && queue.length && frame % 240 < 30;
+    ctx.strokeStyle = barrierOpen ? '#10b981' : '#ef4444';
+    ctx.lineWidth = Math.max(2, 0.12 * g.s);
+    ctx.beginPath();
+    ctx.moveTo(g.x + 2.4 * g.s, g.y - 1.2 * g.s);
+    if (barrierOpen) ctx.lineTo(g.x + 2.0 * g.s, g.y - 3.0 * g.s);
+    else ctx.lineTo(g.x - 2.6 * g.s, g.y - 1.2 * g.s);
+    ctx.stroke();
+
+    // 대기 차량 (먼 쪽=선두부터 그려야 가까운 차가 위에 겹침)
+    const ids = new Set(queue.map(q => q.id));
+    for (const id of [...shown.keys()]) if (!ids.has(id)) shown.delete(id);
+    queue.forEach((q, i) => {
+      const cur = shown.has(q.id) ? shown.get(q.id) : i + 2;
+      shown.set(q.id, cur + (i - cur) * 0.05);
+    });
+
+    queue.slice().reverse().forEach(q => {
+      const k = shown.get(q.id);
+      const z = gateZ - 1.4 - k * SPACING;
+      if (z < 1.15) return; // 카메라 뒤쪽(화면 밖) 차량
+      const p = project(-0.3, z);
+      const tw = 2.3 * p.s, th = 3.0 * p.s;
+      const x = p.x - tw / 2, y = p.y - th;
+      // 컨테이너 + 트레일러 후면
+      ctx.fillStyle = ['#b91c1c', '#1d4ed8', '#047857', '#a16207'][q.id.charCodeAt(q.id.length - 1) % 4];
+      ctx.fillRect(x, y, tw, th * 0.82);
+      ctx.fillStyle = 'rgba(0,0,0,0.25)';
+      for (let r = 1; r < 6; r++) ctx.fillRect(x + (tw * r) / 6, y, Math.max(1, tw * 0.015), th * 0.82);
+      ctx.fillStyle = '#0f172a';
+      ctx.fillRect(x, y + th * 0.82, tw, th * 0.18);
+      // 번호판 + 후미등
+      ctx.fillStyle = '#f8fafc';
+      ctx.fillRect(p.x - tw * 0.16, y + th * 0.86, tw * 0.32, th * 0.08);
+      ctx.fillStyle = '#ef4444';
+      ctx.fillRect(x + tw * 0.04, y + th * 0.86, tw * 0.08, th * 0.06);
+      ctx.fillRect(x + tw * 0.88, y + th * 0.86, tw * 0.08, th * 0.06);
+
+      // AI 바운딩 박스 + 라벨
+      const color = q.wait_s >= 30 ? '#f43f5e' : '#f59e0b';
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 1.5;
+      drawBracketBox(ctx, x - 3, y - 3, tw + 6, th + 6, Math.max(6, tw * 0.12));
+      if (p.s > 16) drawTag(ctx, x - 3, y - 21, color, '#020617', `#${q.position} ${q.truck_number || q.id} · ${q.wait_s}s`);
+    });
+
+    if (!gate) {
+      ctx.fillStyle = '#94a3b8';
+      ctx.font = 'bold 13px monospace';
+      ctx.fillText('게이트 대기열 데이터 수신 대기 중...', W / 2 - 130, H / 2);
+    } else if (!queue.length) {
+      ctx.fillStyle = '#10b981';
+      ctx.font = 'bold 13px monospace';
+      ctx.fillText('대기 차량 없음 — 게이트 원활', W / 2 - 110, H * 0.62);
+    }
+
+    // OSD
+    ctx.fillStyle = '#0ea5e9';
+    ctx.font = 'bold 11px monospace';
+    ctx.fillText(`CCTV CAM-Q1 // BUSAN NEW PORT [${terminalCode}] // GATE QUEUE`, 16, 22);
+    ctx.fillStyle = '#ef4444';
+    ctx.beginPath(); ctx.arc(W - 24, 18, 5, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#f8fafc';
+    ctx.font = 'bold 10px monospace';
+    ctx.fillText('REC', W - 52, 22);
+
+    const longest = queue.reduce((m, q) => Math.max(m, q.wait_s), 0);
+    drawLaneStatus(ctx, 16, H - 38, [
+      { lane: '대기 차량', status: `${queue.length}대`, color: queue.length >= 5 ? '#f43f5e' : '#10b981' },
+      { lane: '최장 대기', status: `${longest}초`, color: longest >= 30 ? '#f43f5e' : '#fbbf24' },
+      { lane: '평균 대기', status: `${gate?.avg_wait_s ?? 0}초`, color: '#38bdf8' },
+      { lane: '누적 처리', status: `${gate?.served ?? 0}대`, color: '#10b981' }
+    ]);
+
+    rafId = requestAnimationFrame(render);
+  };
+  render();
+  return () => cancelAnimationFrame(rafId);
 }
 
 // 모서리 브래킷 스타일 바운딩 박스 함수

@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef } from 'react';
 import DeckGL from '@deck.gl/react';
 import { HeatmapLayer } from '@deck.gl/aggregation-layers';
-import { ScatterplotLayer } from '@deck.gl/layers';
+import { ScatterplotLayer, PathLayer, TextLayer } from '@deck.gl/layers';
 import Map from 'react-map-gl/maplibre';
 import 'maplibre-gl/dist/maplibre-gl.css';
 import { io } from 'socket.io-client';
@@ -40,13 +40,17 @@ import { WHAT_IF_SCENARIOS } from './yardData';
 import VisionAICanvas from './VisionAICanvas';
 import EconomicEsgModal from './EconomicEsgModal';
 
+// 시점 프리셋: 각 터미널 게이트(OSM 톨게이트 위치) 중심
 const PORT_PRESETS = {
-  OVERVIEW: { longitude: 128.8105, latitude: 35.0815, zoom: 14, pitch: 48, bearing: 0 },
-  PNIT: { longitude: 128.8010, latitude: 35.0780, zoom: 15.5, pitch: 52, bearing: 20 },
-  PNC: { longitude: 128.8180, latitude: 35.0840, zoom: 15.5, pitch: 52, bearing: -10 },
-  HJNC: { longitude: 128.8250, latitude: 35.0890, zoom: 15.5, pitch: 52, bearing: 15 },
-  HPNT: { longitude: 128.7950, latitude: 35.0720, zoom: 15.5, pitch: 52, bearing: -25 },
+  OVERVIEW: { longitude: 128.8130, latitude: 35.0870, zoom: 13.4, pitch: 45, bearing: 0 },
+  PNIT: { longitude: 128.8317, latitude: 35.0828, zoom: 15.5, pitch: 52, bearing: 20 },
+  PNC: { longitude: 128.8150, latitude: 35.0815, zoom: 15.5, pitch: 52, bearing: -10 },
+  HJNC: { longitude: 128.7977, latitude: 35.0821, zoom: 15.5, pitch: 52, bearing: 15 },
+  HPNT: { longitude: 128.7848, latitude: 35.0819, zoom: 15.5, pitch: 52, bearing: -25 },
 };
+
+const ROAD_WIDTH = { trunk: 7, primary: 6, secondary: 5, tertiary: 4 };
+const EVENT_STATUS = { INCIDENT: '심각', REROUTE: '혼잡', OPTIMIZE: '혼잡', CLEARED: '원활' };
 
 const MAP_STYLES = {
   DARK: { name: '🌙 Dark', url: 'https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json' },
@@ -72,6 +76,14 @@ export default function PortDashboard() {
   // 레이어 토글 상태 (실제 도로 트럭 마커 & 히트맵)
   const [showHeatmap, setShowHeatmap] = useState(true);
   const [showScatter, setShowScatter] = useState(true);
+  const [showRoutes, setShowRoutes] = useState(true);
+
+  // 실제 도로망(OSM) · 차량별 내비게이션 경로 · 도로 통제 · 게이트 대기열
+  const [roadNetwork, setRoadNetwork] = useState(null);
+  const [truckRoutes, setTruckRoutes] = useState({});
+  const [incidents, setIncidents] = useState([]);
+  const [gateStatus, setGateStatus] = useState([]);
+  const [selectedTruckId, setSelectedTruckId] = useState(null);
 
   // What-If 시나리오 시뮬레이터 상태
   const [selectedScenarioKey, setSelectedScenarioKey] = useState('NORMAL');
@@ -157,6 +169,7 @@ export default function PortDashboard() {
     }));
   };
 
+  // 소켓 연결은 한 번만 (시나리오 변경 시 재연결하지 않음)
   useEffect(() => {
     const socketUrl = import.meta.env.PROD ? undefined : 'http://localhost:3000';
     const socket = io(socketUrl);
@@ -175,6 +188,25 @@ export default function PortDashboard() {
         return newArray.length > 20 ? newArray.slice(1) : newArray;
       });
     });
+
+    socket.on('road_network', setRoadNetwork);
+    socket.on('truck_routes', (routes) => {
+      setTruckRoutes(prev => {
+        const next = { ...prev };
+        routes.forEach(r => { next[r.id] = r.path; });
+        return next;
+      });
+    });
+    socket.on('road_incidents', setIncidents);
+    socket.on('gate_status', setGateStatus);
+    socket.on('route_event', (ev) => {
+      setEventLogs(prev => [{ ...ev, terminal: 'ROAD', status: EVENT_STATUS[ev.type] || '원활' }, ...prev].slice(0, 8));
+    });
+
+    return () => socket.disconnect();
+  }, []);
+
+  useEffect(() => {
 
     const fetchAiPredictions = async () => {
       const terminals = ['PNIT', 'PNC', 'HJNC', 'HPNT'];
@@ -264,10 +296,7 @@ export default function PortDashboard() {
     fetchAiPredictions();
     const interval = setInterval(fetchAiPredictions, 10000); 
 
-    return () => { 
-      socket.disconnect(); 
-      clearInterval(interval); 
-    };
+    return () => clearInterval(interval);
   }, [selectedScenarioKey]);
 
   const handleDownloadCsv = () => {
@@ -285,8 +314,84 @@ export default function PortDashboard() {
     document.body.removeChild(link);
   };
 
-  // ----------------- Deck.gl 레이어 구성 (실시간 도로 주행 트럭만 표시) -----------------
+  // ----------------- Deck.gl 레이어 구성 (실제 도로망 + 내비게이션 경로 + 차량) -----------------
+  const blockedIds = new Set(incidents.map(i => i.id));
+  // 도로 구간 클릭 → 서버에 통제/해제 토글 요청 (해당 구간 경유 차량은 서버에서 즉시 우회 경로 재탐색)
+  const handleRoadClick = ({ object }) => {
+    if (object && socketRef.current) socketRef.current.emit('toggle_road_block', { segmentId: object.id });
+    return true;
+  };
+  const routeData = Object.entries(truckRoutes)
+    .filter(([id, path]) => path.length > 1 && trucks.some(t => t.id === id))
+    .map(([id, path]) => ({ id, path, selected: id === selectedTruckId }))
+    .sort((a, b) => a.selected - b.selected);
+
   const layers = [
+    // 0-1. OpenStreetMap 실제 도로망 (클릭 시 도로 통제/해제)
+    roadNetwork && new PathLayer({
+      id: 'road-network',
+      data: roadNetwork.segments,
+      getPath: d => d.path,
+      getColor: d => blockedIds.has(d.id) ? [239, 68, 68, 230] : [148, 163, 184, 70],
+      getWidth: d => blockedIds.has(d.id) ? 10 : (ROAD_WIDTH[d.highway] || 3),
+      widthUnits: 'meters',
+      widthMinPixels: 2,
+      capRounded: true,
+      jointRounded: true,
+      pickable: true,
+      autoHighlight: true,
+      highlightColor: [251, 191, 36, 160],
+      updateTriggers: { getColor: incidents, getWidth: incidents },
+      onClick: handleRoadClick
+    }),
+
+    // 0-2. 차량별 A* 내비게이션 남은 경로 (선택 차량은 강조)
+    showRoutes && new PathLayer({
+      id: 'truck-routes',
+      data: routeData,
+      getPath: d => d.path,
+      getColor: d => d.selected ? [56, 189, 248, 255] : [56, 189, 248, 45],
+      getWidth: d => d.selected ? 6 : 2,
+      widthUnits: 'pixels',
+      capRounded: true,
+      jointRounded: true,
+      updateTriggers: { getColor: selectedTruckId, getWidth: selectedTruckId }
+    }),
+
+    // 0-3. 도로 통제 지점
+    new ScatterplotLayer({
+      id: 'incidents',
+      data: incidents,
+      getPosition: d => d.position,
+      getFillColor: [239, 68, 68, 220],
+      getLineColor: [255, 255, 255, 255],
+      lineWidthMinPixels: 2,
+      stroked: true,
+      getRadius: 30,
+      radiusMinPixels: 9,
+      pickable: true
+    }),
+
+    // 0-4. 터미널 게이트 라벨 (대기열 대수, 클릭 시 대기열 CCTV)
+    new TextLayer({
+      id: 'gate-labels',
+      data: gateStatus,
+      getPosition: d => d.position,
+      getText: d => `${d.code} Q${d.queue.length}`,
+      getColor: d => d.queue.length >= 5 ? [251, 113, 133, 255] : [226, 232, 240, 255],
+      getSize: 13,
+      fontWeight: 'bold',
+      background: true,
+      getBackgroundColor: [15, 23, 42, 220],
+      backgroundPadding: [6, 3],
+      getPixelOffset: [0, -22],
+      pickable: true,
+      onClick: ({ object }) => {
+        if (object) { setSelectedCamera('CAM_GATE_QUEUE'); setCctvModalTerminal(object.code); }
+        return true;
+      }
+    }),
+
     // 1. 트럭 혼잡도 히트맵
     showHeatmap && new HeatmapLayer({
       id: 'heatmap-layer',
@@ -307,11 +412,23 @@ export default function PortDashboard() {
       getFillColor: d => {
         if (d.status === 'BOTTLENECK' || d.status === 'WAITING') return [255, 50, 50, 240]; // 🔴 항만 게이트 병목 정체
         if (d.status === 'STOPPED_SIGNAL') return [255, 165, 0, 230]; // 🟠 단순 신호 대기
+        if (d.rerouted) return [192, 132, 252, 240]; // 🟣 우회 경로 재탐색 직후
         return [50, 255, 50, 210]; // 🟢 정상 주행
       },
+      getLineColor: [255, 255, 255, 255],
+      getLineWidth: d => d.id === selectedTruckId ? 3 : 0,
+      lineWidthUnits: 'pixels',
+      stroked: true,
       getRadius: d => d.isReal ? 28 : 12,
       radiusMinPixels: 5,
-      pickable: true
+      pickable: true,
+      onClick: ({ object }) => {
+        if (object) setSelectedTruckId(object.id === selectedTruckId ? null : object.id);
+        return true;
+      },
+      updateTriggers: { getLineWidth: selectedTruckId },
+      // 1초 간격으로 들어오는 좌표 사이를 부드럽게 보간해 실제 주행처럼 보이게 함
+      transitions: { getPosition: 1000, getFillColor: 300 }
     })
   ].filter(Boolean);
 
@@ -338,6 +455,18 @@ export default function PortDashboard() {
       lineHeight: '1.5'
     };
 
+    if (object.path && object.highway) {
+      const blocked = blockedIds.has(object.id);
+      return { html: `<strong>🛣️ ${object.name || '이름 없는 도로'}</strong> (${object.highway})<br/>${blocked ? '🚧 통제 중 — 클릭하여 해제' : '클릭하여 도로 통제 (사고/공사 가정)'}`, style: baseTooltipStyle };
+    }
+    if (object.reason) {
+      const left = object.until ? `<br/>해제 예정: ${Math.max(0, Math.round((object.until - Date.now()) / 1000))}초 후` : '';
+      return { html: `<strong>🚧 ${object.name} 통제</strong><br/>사유: ${object.reason}${left}`, style: baseTooltipStyle };
+    }
+    if (object.queue) {
+      return { html: `<strong>🚪 ${object.name}</strong><br/>대기열: ${object.queue.length}대 · 누적 처리 ${object.served}대<br/>평균 대기 ${object.avg_wait_s}초<br/>클릭하여 대기열 CCTV 보기`, style: baseTooltipStyle };
+    }
+
     // 실시간 도로 주행 화물 트럭 툴팁
     let statusText = '🟢 정상 주행 중';
     if (object.status === 'STOPPED_SIGNAL') statusText = '🟠 단순 신호 대기 중 (30초 미만)';
@@ -347,6 +476,11 @@ export default function PortDashboard() {
     html += `<strong>👤 기사 성명:</strong> ${object.driver_name || '김항만'}<br/>`;
     html += `<strong>🏢 소속 운송사:</strong> ${object.company || '스마트 해운물류'}<br/>`;
     html += `<strong>📍 관제 상태:</strong> ${statusText}`;
+    if (object.destination) {
+      html += `<br/><strong>🧭 목적지:</strong> ${object.destination} (${(object.remaining_m / 1000).toFixed(1)}km · 약 ${Math.ceil(object.eta_s / 60)}분)`;
+      html += `<br/><strong>🛣️ 현재 도로:</strong> ${object.road_name}`;
+      if (object.reroute_count) html += `<br/><strong>🔀 경로 재탐색:</strong> ${object.reroute_count}회 (${object.reroute_reason})`;
+    }
     if (object.prediction) {
       html += `<br/><strong>예측 대기시간:</strong> ${object.prediction.predicted_wait_time_minutes}분`;
       html += `<br/><strong>탄소 배출량:</strong> ${object.prediction.co2_emissions_kg}kg`;
@@ -493,6 +627,17 @@ export default function PortDashboard() {
             }}
           >
             차량 마커 {showScatter ? 'ON' : 'OFF'}
+          </button>
+          <button
+            onClick={() => setShowRoutes(!showRoutes)}
+            style={{
+              background: showRoutes ? 'rgba(56, 189, 248, 0.25)' : 'rgba(255,255,255,0.05)',
+              border: showRoutes ? '1px solid #38bdf8' : '1px solid rgba(255,255,255,0.1)',
+              borderRadius: '6px', padding: '3px 8px', fontSize: '0.7rem',
+              color: showRoutes ? '#7dd3fc' : '#64748b', fontWeight: 'bold', cursor: 'pointer'
+            }}
+          >
+            경로 {showRoutes ? 'ON' : 'OFF'}
           </button>
         </div>
 
@@ -899,6 +1044,7 @@ export default function PortDashboard() {
             {/* 카메라 각도 셀렉터 */}
             <div style={{ display: 'flex', gap: '8px', marginBottom: '12px' }}>
               {[
+                { id: 'CAM_GATE_QUEUE', name: '게이트 앞 대기열 (실시간)' },
                 { id: 'CAM_GATE_A', name: '게이트 진입로 (차량/번호판 자동 OCR 검수)' },
                 { id: 'CAM_YARD_CRANE', name: '야드 크레인 상차 구역 (컨테이너 인양)' }
               ].map(cam => (
@@ -919,7 +1065,11 @@ export default function PortDashboard() {
 
             {/* 실시간 YOLO AI 캔버스 */}
             <div style={{ width: '100%', height: '340px', borderRadius: '14px', overflow: 'hidden' }}>
-              <VisionAICanvas cameraMode={selectedCamera} terminalCode={cctvModalTerminal} />
+              <VisionAICanvas
+                cameraMode={selectedCamera}
+                terminalCode={cctvModalTerminal}
+                gateQueue={gateStatus.find(g => g.code === cctvModalTerminal) || null}
+              />
             </div>
           </div>
         </div>

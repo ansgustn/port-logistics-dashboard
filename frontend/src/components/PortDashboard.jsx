@@ -171,7 +171,8 @@ export default function PortDashboard() {
 
   // 소켓 연결은 한 번만 (시나리오 변경 시 재연결하지 않음)
   useEffect(() => {
-    const socketUrl = import.meta.env.PROD ? undefined : 'http://localhost:3000';
+    // 같은 주소(origin)로 접속하고, 개발 서버(vite)가 /socket.io 요청을 백엔드(3000)로 넘겨줍니다.
+    const socketUrl = import.meta.env.VITE_SOCKET_URL || undefined;
     const socket = io(socketUrl);
     socketRef.current = socket;
     

@@ -72,7 +72,7 @@ export default function NavigationMap({ selectedTerminal }) {
 
   // 관제 센터 우회 명령 수신 연동
   useEffect(() => {
-    const socket = io('http://localhost:3000');
+    const socket = io();
     socket.on('dispatch_reroute', (data) => {
       setRerouteMessage(data.message);
       voiceService.speakReroute(data.terminal_code || 'PNIT');
@@ -92,7 +92,7 @@ export default function NavigationMap({ selectedTerminal }) {
             cargo_volume: 2500, temperature: 28.5, precipitation: 0,
             traffic_volume: 550, terminal_code: code, day_of_week: "FRI", time_block: "12-18"
           };
-          const response = await axios.post('http://localhost:3000/api/predict/wait-time', payload);
+          const response = await axios.post('/api/predict/wait-time', payload);
           return response.data;
         }));
         

@@ -100,7 +100,7 @@ class GpsService {
       };
 
       try {
-        await axios.post('http://localhost:3000/api/sensor', payload);
+        await axios.post('/api/sensor', payload);
       } catch (err) {
         console.error('[GPS] 전송 실패', err.message);
       }

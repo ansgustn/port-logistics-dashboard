@@ -45,6 +45,9 @@ out/
 *.swo
 .DS_Store
 Thumbs.db
+*.bak
+*.bak*
+
 
 # Unity build artifacts & temp
 [Aa]sset[Ss]erver/

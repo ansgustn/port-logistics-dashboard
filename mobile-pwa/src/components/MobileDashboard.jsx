@@ -25,7 +25,7 @@ export default function MobileDashboard({ setActiveTab, setSelectedTerminal }) {
             day_of_week: "FRI",
             time_block: "12-18"
           };
-          const response = await axios.post('http://localhost:3000/api/predict/wait-time', payload);
+          const response = await axios.post('/api/predict/wait-time', payload);
           return response.data;
         }));
         setPredictions(results);
